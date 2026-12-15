@@ -15,10 +15,17 @@ typealias EndpointResolutionResult = Result<(Endpoint, Endpoint), DNSResolutionE
 class PacketTunnelSettingsGenerator {
     let tunnelConfiguration: TunnelConfiguration
     let resolvedEndpoints: [Endpoint?]
+    /// The configuration the system's network settings come from, when they should differ from
+    /// WireGuard's: for example, to route less through the tunnel than the peers' allowed IPs while
+    /// WireGuard keeps forwarding whatever still reaches it. Only `generateNetworkSettings()` reads it;
+    /// the UAPI configuration and endpoints always come from `tunnelConfiguration`. Nil means
+    /// `tunnelConfiguration`.
+    let networkSettingsConfiguration: TunnelConfiguration?
 
-    init(tunnelConfiguration: TunnelConfiguration, resolvedEndpoints: [Endpoint?]) {
+    init(tunnelConfiguration: TunnelConfiguration, resolvedEndpoints: [Endpoint?], networkSettingsConfiguration: TunnelConfiguration? = nil) {
         self.tunnelConfiguration = tunnelConfiguration
         self.resolvedEndpoints = resolvedEndpoints
+        self.networkSettingsConfiguration = networkSettingsConfiguration
     }
 
     func endpointUapiConfiguration() -> (String, [EndpointResolutionResult?]) {
@@ -74,7 +81,16 @@ class PacketTunnelSettingsGenerator {
         return (wgSettings, resolutionResults)
     }
 
+    /// Whether `wgConfig`, another generator's `uapiConfiguration()`, differs from this one's. Applying an identical
+    /// configuration isn't a no-op: its `replace_peers` tears down every peer's sessions.
+    func uapiConfigurationDiffers(from wgConfig: String) -> Bool {
+        return uapiConfiguration().0 != wgConfig
+    }
+
     func generateNetworkSettings() -> NEPacketTunnelNetworkSettings {
+        // Shadows the property, so everything below reads the settings configuration.
+        let tunnelConfiguration = networkSettingsConfiguration ?? self.tunnelConfiguration
+
         /* iOS requires a tunnel endpoint, whereas in WireGuard it's valid for
          * a tunnel to have no endpoint, or for there to be many endpoints, in
          * which case, displaying a single one in settings doesn't really
@@ -113,8 +129,8 @@ class PacketTunnelSettingsGenerator {
             networkSettings.mtu = NSNumber(value: mtu)
         }
 
-        let (ipv4Addresses, ipv6Addresses) = addresses()
-        let (ipv4IncludedRoutes, ipv6IncludedRoutes) = includedRoutes()
+        let (ipv4Addresses, ipv6Addresses) = addresses(of: tunnelConfiguration)
+        let (ipv4IncludedRoutes, ipv6IncludedRoutes) = includedRoutes(of: tunnelConfiguration)
 
         let ipv4Settings = NEIPv4Settings(addresses: ipv4Addresses.map { $0.destinationAddress }, subnetMasks: ipv4Addresses.map { $0.destinationSubnetMask })
         ipv4Settings.includedRoutes = ipv4IncludedRoutes
@@ -127,7 +143,7 @@ class PacketTunnelSettingsGenerator {
         return networkSettings
     }
 
-    private func addresses() -> ([NEIPv4Route], [NEIPv6Route]) {
+    private func addresses(of tunnelConfiguration: TunnelConfiguration) -> ([NEIPv4Route], [NEIPv6Route]) {
         var ipv4Routes = [NEIPv4Route]()
         var ipv6Routes = [NEIPv6Route]()
         for addressRange in tunnelConfiguration.interface.addresses {
@@ -145,7 +161,7 @@ class PacketTunnelSettingsGenerator {
         return (ipv4Routes, ipv6Routes)
     }
 
-    private func includedRoutes() -> ([NEIPv4Route], [NEIPv6Route]) {
+    private func includedRoutes(of tunnelConfiguration: TunnelConfiguration) -> ([NEIPv4Route], [NEIPv6Route]) {
         var ipv4IncludedRoutes = [NEIPv4Route]()
         var ipv6IncludedRoutes = [NEIPv6Route]()
 

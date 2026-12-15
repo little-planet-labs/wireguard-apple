@@ -175,6 +175,19 @@ public class WireGuardAdapter {
     ///   - tunnelConfiguration: tunnel configuration.
     ///   - completionHandler: completion handler.
     public func start(tunnelConfiguration: TunnelConfiguration, completionHandler: @escaping (WireGuardAdapterError?) -> Void) {
+        start(tunnelConfiguration: tunnelConfiguration, networkSettingsConfiguration: nil, completionHandler: completionHandler)
+    }
+
+    /// Start the tunnel, with the system's network settings (addresses, routes, DNS and MTU) taken from
+    /// a different configuration than WireGuard's. This lets a client route less through the tunnel
+    /// than the peers' allowed IPs, while WireGuard still forwards whatever reaches it instead of
+    /// dropping it. The adapter keeps both, so a network change re-applies the same pair.
+    /// - Parameters:
+    ///   - tunnelConfiguration: tunnel configuration, for WireGuard and endpoint resolution.
+    ///   - networkSettingsConfiguration: the configuration for the system's network settings, or nil
+    ///     to use `tunnelConfiguration`.
+    ///   - completionHandler: completion handler.
+    public func start(tunnelConfiguration: TunnelConfiguration, networkSettingsConfiguration: TunnelConfiguration?, completionHandler: @escaping (WireGuardAdapterError?) -> Void) {
         workQueue.async {
             guard case .stopped = self.state else {
                 completionHandler(.invalidState)
@@ -188,7 +201,7 @@ public class WireGuardAdapter {
             networkMonitor.start(queue: self.workQueue)
 
             do {
-                let settingsGenerator = try self.makeSettingsGenerator(with: tunnelConfiguration)
+                let settingsGenerator = try self.makeSettingsGenerator(with: tunnelConfiguration, networkSettingsConfiguration: networkSettingsConfiguration)
                 try self.setNetworkSettings(settingsGenerator.generateNetworkSettings())
 
                 let (wgConfig, resolutionResults) = settingsGenerator.uapiConfiguration()
@@ -239,6 +252,23 @@ public class WireGuardAdapter {
     ///   - tunnelConfiguration: tunnel configuration.
     ///   - completionHandler: completion handler.
     public func update(tunnelConfiguration: TunnelConfiguration, completionHandler: @escaping (WireGuardAdapterError?) -> Void) {
+        update(tunnelConfiguration: tunnelConfiguration, networkSettingsConfiguration: nil, reappliesUnchangedConfiguration: true, completionHandler: completionHandler)
+    }
+
+    /// Update runtime configuration, with the system's network settings taken from a different
+    /// configuration than WireGuard's, as in `start(tunnelConfiguration:networkSettingsConfiguration:completionHandler:)`.
+    /// Unlike `update(tunnelConfiguration:completionHandler:)`, WireGuard is only reconfigured if its
+    /// configuration changed, so an update of only the network settings keeps the peers' sessions.
+    /// - Parameters:
+    ///   - tunnelConfiguration: tunnel configuration, for WireGuard and endpoint resolution.
+    ///   - networkSettingsConfiguration: the configuration for the system's network settings, or nil
+    ///     to use `tunnelConfiguration`.
+    ///   - completionHandler: completion handler.
+    public func update(tunnelConfiguration: TunnelConfiguration, networkSettingsConfiguration: TunnelConfiguration?, completionHandler: @escaping (WireGuardAdapterError?) -> Void) {
+        update(tunnelConfiguration: tunnelConfiguration, networkSettingsConfiguration: networkSettingsConfiguration, reappliesUnchangedConfiguration: false, completionHandler: completionHandler)
+    }
+
+    private func update(tunnelConfiguration: TunnelConfiguration, networkSettingsConfiguration: TunnelConfiguration?, reappliesUnchangedConfiguration: Bool, completionHandler: @escaping (WireGuardAdapterError?) -> Void) {
         workQueue.async {
             if case .stopped = self.state {
                 completionHandler(.invalidState)
@@ -254,18 +284,22 @@ public class WireGuardAdapter {
             }
 
             do {
-                let settingsGenerator = try self.makeSettingsGenerator(with: tunnelConfiguration)
+                let settingsGenerator = try self.makeSettingsGenerator(with: tunnelConfiguration, networkSettingsConfiguration: networkSettingsConfiguration)
                 try self.setNetworkSettings(settingsGenerator.generateNetworkSettings())
 
                 switch self.state {
-                case .started(let handle, _):
+                case .started(let handle, let runningSettingsGenerator):
                     let (wgConfig, resolutionResults) = settingsGenerator.uapiConfiguration()
                     self.logEndpointResolutionResults(resolutionResults)
 
-                    wgSetConfig(handle, wgConfig)
-                    #if os(iOS)
-                    wgDisableSomeRoamingForBrokenMobileSemantics(handle)
-                    #endif
+                    // Even an identical configuration would tear down every peer's sessions, through its
+                    // `replace_peers`, so it's skipped when only the network settings change.
+                    if reappliesUnchangedConfiguration || runningSettingsGenerator.uapiConfigurationDiffers(from: wgConfig) {
+                        wgSetConfig(handle, wgConfig)
+                        #if os(iOS)
+                        wgDisableSomeRoamingForBrokenMobileSemantics(handle)
+                        #endif
+                    }
 
                     self.state = .started(handle, settingsGenerator)
 
@@ -384,13 +418,16 @@ public class WireGuardAdapter {
     }
 
     /// Resolves the hostnames in the given tunnel configuration and return settings generator.
-    /// - Parameter tunnelConfiguration: an instance of type `TunnelConfiguration`.
+    /// - Parameters:
+    ///   - tunnelConfiguration: an instance of type `TunnelConfiguration`.
+    ///   - networkSettingsConfiguration: the configuration for the system's network settings, or nil.
     /// - Throws: an error of type `WireGuardAdapterError`.
     /// - Returns: an instance of type `PacketTunnelSettingsGenerator`.
-    private func makeSettingsGenerator(with tunnelConfiguration: TunnelConfiguration) throws -> PacketTunnelSettingsGenerator {
+    private func makeSettingsGenerator(with tunnelConfiguration: TunnelConfiguration, networkSettingsConfiguration: TunnelConfiguration?) throws -> PacketTunnelSettingsGenerator {
         return PacketTunnelSettingsGenerator(
             tunnelConfiguration: tunnelConfiguration,
-            resolvedEndpoints: try self.resolvePeers(for: tunnelConfiguration)
+            resolvedEndpoints: try self.resolvePeers(for: tunnelConfiguration),
+            networkSettingsConfiguration: networkSettingsConfiguration
         )
     }
 
