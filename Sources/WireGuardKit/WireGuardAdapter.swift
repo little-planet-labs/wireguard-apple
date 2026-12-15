@@ -268,6 +268,59 @@ public class WireGuardAdapter {
         update(tunnelConfiguration: tunnelConfiguration, networkSettingsConfiguration: networkSettingsConfiguration, reappliesUnchangedConfiguration: false, completionHandler: completionHandler)
     }
 
+    /// Update only the system's network settings. WireGuard keeps its configuration and the endpoints
+    /// already resolved for it, so nothing is resolved and WireGuard isn't reconfigured: this works
+    /// while the system's DNS can't be reached, and the peers' sessions carry on. The adapter keeps the
+    /// new settings, so a restart after the network comes back applies them, with the same endpoints.
+    /// - Parameters:
+    ///   - networkSettingsConfiguration: the configuration for the system's network settings, or nil
+    ///     to use WireGuard's configuration.
+    ///   - completionHandler: completion handler.
+    public func updateNetworkSettings(networkSettingsConfiguration: TunnelConfiguration?, completionHandler: @escaping (WireGuardAdapterError?) -> Void) {
+        workQueue.async {
+            let runningSettingsGenerator: PacketTunnelSettingsGenerator
+            switch self.state {
+            case .started(_, let settingsGenerator), .temporaryShutdown(let settingsGenerator):
+                runningSettingsGenerator = settingsGenerator
+            case .stopped:
+                completionHandler(.invalidState)
+                return
+            }
+
+            // As in `update`: this broadcasts the `NEVPNStatusDidChange` notification to the GUI process.
+            self.packetTunnelProvider?.reasserting = true
+            defer {
+                self.packetTunnelProvider?.reasserting = false
+            }
+
+            let settingsGenerator = PacketTunnelSettingsGenerator(
+                tunnelConfiguration: runningSettingsGenerator.tunnelConfiguration,
+                resolvedEndpoints: runningSettingsGenerator.resolvedEndpoints,
+                networkSettingsConfiguration: networkSettingsConfiguration
+            )
+
+            do {
+                try self.setNetworkSettings(settingsGenerator.generateNetworkSettings())
+            } catch let error as WireGuardAdapterError {
+                completionHandler(error)
+                return
+            } catch {
+                fatalError()
+            }
+
+            switch self.state {
+            case .started(let handle, _):
+                self.state = .started(handle, settingsGenerator)
+            case .temporaryShutdown:
+                self.state = .temporaryShutdown(settingsGenerator)
+            case .stopped:
+                fatalError()
+            }
+
+            completionHandler(nil)
+        }
+    }
+
     private func update(tunnelConfiguration: TunnelConfiguration, networkSettingsConfiguration: TunnelConfiguration?, reappliesUnchangedConfiguration: Bool, completionHandler: @escaping (WireGuardAdapterError?) -> Void) {
         workQueue.async {
             if case .stopped = self.state {
